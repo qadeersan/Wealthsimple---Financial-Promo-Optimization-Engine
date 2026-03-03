@@ -172,7 +172,7 @@ with title_col:
     )
     st.markdown(
         "AI autonomously designs, tests, and optimizes financial promotions. "
-        "Learns which framing maximizes 5-year acquisition LTV. "
+        "Learns which framing maximizes 90-day customer LTV. "
         "Human retains authority over risk."
     )
 

@@ -104,19 +104,19 @@ A small amount of noise is added. The result is clamped between 1% and 55%.
 
 Users who convert make a deposit. The base deposit for the segment is scaled by income relative to the segment average, then multiplied by trait-specific modifiers. `deposit_match_pct` produces the highest deposits (1.45x base) because matched incentives attract larger initial commitments.
 
-**Stage 3 — 5-Year Net Present Value**
+**Stage 3 — 90-Day LTV**
 
-For each converted user, the system calculates the present value of revenue streams over 5 years — assuming segment-specific retention rates (customers gradually churn), AUM growth, and additional annual deposits:
+For each converted user, the system calculates revenue across 7 streams over the first 90 days:
 
-1. Management fee (0.5% annual on AUM)
-2. Trading commissions (deposit × trading intensity × 10bps)
-3. FX / crypto spread revenue
-4. Cash account interest margin
-5. Premium subscription probability × $10/month
-6. Cross-sell probability × expected cross-sell value
-7. Referral probability × average referral value
+1. Management fee — 0.5% annual rate, prorated to 90 days on the opening deposit
+2. Trading commissions — deposit × trading intensity × 10bps, prorated to 90 days
+3. FX / crypto spread — deposit × 15bps, prorated to 90 days
+4. Cash account margin — deposit × cash allocation × 1.5% interest spread, prorated to 90 days
+5. Premium subscription — uptake probability × $10/month × 3 months
+6. Cross-sell revenue — 90-day probability of opening a second product × average value
+7. Referral credit — 90-day probability of referring a new user × average referral value
 
-The incentive cost is subtracted once at acquisition. The result is the net LTV for that user–variant pairing, stored in `simulation_results`.
+The incentive cost (one-time at acquisition) is then subtracted. The result is the 90-day net LTV for that user–variant pairing, stored in `simulation_results`.
 
 ---
 
@@ -128,7 +128,7 @@ After all users have been simulated, results are grouped by `variant_id`. For ea
 
 - **Conversion rate** — what fraction of users converted
 - **Average deposit** — among converters
-- **Average revenue** — 5-year NPV revenue among converters
+- **Average revenue** — 90-day revenue among converters
 - **Average cost** — incentive cost among converters
 - **Average LTV** — net LTV spread across *all* users shown (including non-converters), because that's what matters for a marketing decision — the expected return per impression
 
@@ -221,7 +221,7 @@ promo_engine/
   segmentation.py     # Deterministic rule-based segment assignment
   constraints.py      # Human spend ceiling enforcement
   promo_generator.py  # LLM-powered structured promo variant creation
-  simulation.py       # 5-year NPV financial outcome simulator
+  simulation.py       # 90-day customer LTV financial outcome simulator
   metrics.py          # Per-variant aggregation (LTV, CR, revenue, cost)
   bandit.py           # Epsilon-greedy contextual bandit
   orchestrator.py     # Multi-round optimization loop

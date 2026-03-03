@@ -1,33 +1,29 @@
 """
-5-year NPV customer acquisition value simulator.
+90-day customer acquisition LTV simulator.
 
-Revenue model (per acquired customer, per year, with retention decay):
+Revenue model (per acquired customer, over the first 90 days):
 
-  1. Management fee       — 0.5% annual on AUM
-  2. Trading commissions  — deposit × trading_intensity × 10bps
-  3. FX / crypto spread   — AUM × spread_rate (segment-dependent)
-  4. Cash account margin  — AUM × cash_allocation × interest_spread
-  5. Premium subscription — premium_uptake_prob × $10/month
-  6. Cross-sell revenue   — probability of opening additional product × avg value
-  7. Referral credit      — probability of referring a new user × avg referral value
-
-AUM growth: each year, AUM = prior AUM × (1 + organic_growth) + additional deposits.
-Retention:  survival probability compounds each year.
-Discount:   10% annual discount rate to NPV.
+  1. Management fee       — 0.5% annual on AUM, prorated to 90 days
+  2. Trading commissions  — deposit × trading_intensity × 10bps, prorated to 90 days
+  3. FX / crypto spread   — deposit × spread_rate, prorated to 90 days
+  4. Cash account margin  — deposit × cash_allocation × interest_spread, prorated to 90 days
+  5. Premium subscription — premium_uptake_prob × $10/month × 3 months
+  6. Cross-sell revenue   — 90-day probability of opening a second product × avg value
+  7. Referral credit      — 90-day probability of referring a new user × avg referral value
 
 The incentive cost is subtracted once (at acquisition).
 
 This is deliberately structured so that:
   - Certain (framing, incentive_type, segment) combos produce higher CR AND
-    higher deposits → much higher LTV.
-  - deposit_match_pct has the best deposit uplift but costs scale with deposit,
-    so the bandit must learn the sweet-spot rate per segment.
+    higher deposits → higher 90-day LTV.
+  - deposit_match_pct has the best deposit uplift but its cost scales with
+    deposit size, so the bandit must learn the sweet-spot rate per segment.
   - The bandit has a real, learnable signal because the modifier tables are
     deterministic and the noise is small relative to the structural differences.
   - Exploit variants (proven combos re-selected by the bandit) receive cumulative
     refinement bonuses: tighter noise, higher CR calibration, deposit uplift,
-    retention boost, and incentive cost efficiency — modelling a real-world system
-    that improves messaging quality with each iteration.
+    and an engagement multiplier on revenue — modelling a real-world system that
+    improves messaging quality with each iteration.
   - Trait-combo-based seeding ensures the same combo produces correlated results
     across rounds, so top performers stay top performers when re-selected.
 """
@@ -71,24 +67,6 @@ TRADING_INTENSITY: dict[str, float] = {
     "E": 2.5,
 }
 
-# Annual retention rate: prob a user stays for another year
-ANNUAL_RETENTION: dict[str, float] = {
-    "A": 0.70,
-    "B": 0.85,
-    "C": 0.60,
-    "D": 0.90,
-    "E": 0.55,
-}
-
-# Organic AUM growth per year (market appreciation + reinvested dividends)
-AUM_GROWTH_RATE: dict[str, float] = {
-    "A": 0.08,
-    "B": 0.06,
-    "C": 0.04,
-    "D": 0.07,
-    "E": 0.10,
-}
-
 # Fraction of AUM held in cash (earns interest margin for WS)
 CASH_ALLOCATION: dict[str, float] = {
     "A": 0.15,
@@ -115,9 +93,9 @@ CROSS_SELL_PROB: dict[str, float] = {
     "D": 0.20,
     "E": 0.30,
 }
-CROSS_SELL_VALUE = 80.0  # avg incremental revenue from second product
+CROSS_SELL_VALUE = 80.0  # avg incremental revenue from a second product
 
-# Referral: probability user refers someone
+# Referral: probability user refers someone within 90 days (annual rate × 0.25)
 REFERRAL_PROB: dict[str, float] = {
     "A": 0.12,
     "B": 0.08,
@@ -127,20 +105,11 @@ REFERRAL_PROB: dict[str, float] = {
 }
 REFERRAL_VALUE = 50.0  # avg value of a referred user
 
-# Additional annual deposits (existing customers deposit more over time)
-ADDITIONAL_ANNUAL_DEPOSIT: dict[str, float] = {
-    "A": 1_500.0,
-    "B": 5_000.0,
-    "C": 1_000.0,
-    "D": 10_000.0,
-    "E": 800.0,
-}
-
-FX_SPREAD_RATE = 0.0015          # 15bps on FX/crypto volume (as fraction of AUM)
-INTEREST_SPREAD = 0.015          # 1.5% spread on cash balances
-MANAGEMENT_FEE_RATE = 0.005      # 0.5% annual
-DISCOUNT_RATE = 0.10             # 10% annual discount rate
-NPV_YEARS = 5
+FX_SPREAD_RATE      = 0.0015   # 15bps on FX/crypto volume (as fraction of deposit)
+INTEREST_SPREAD     = 0.015    # 1.5% spread on cash balances
+MANAGEMENT_FEE_RATE = 0.005    # 0.5% annual on AUM
+DAYS_IN_WINDOW      = 90
+YEAR_FRACTION       = DAYS_IN_WINDOW / 365.0   # ≈ 0.247
 
 # ---------------------------------------------------------------------------
 # CR modifier table
@@ -279,7 +248,7 @@ def _incentive_cost(
 
 
 # ---------------------------------------------------------------------------
-# 5-year NPV revenue model
+# 90-day revenue model
 # ---------------------------------------------------------------------------
 
 def _compute_ltv(
@@ -290,18 +259,28 @@ def _compute_ltv(
     round_num: int = 1,
 ) -> tuple[float, float, float, float]:
     """
-    Returns (total_revenue, incentive_cost, net_ltv, revenue_breakdown_dict).
+    Returns (total_revenue, incentive_cost, net_ltv, unused_placeholder).
 
-    Revenue is a 5-year NPV across 7 streams, discounted at 10%, with
-    segment-specific annual retention rates and AUM growth.
+    All revenue is prorated to the 90-day acquisition window:
+      1. Management fee      — deposit × 0.5% × (90/365)
+      2. Trading commissions — deposit × trading_intensity × 10bps × (90/365)
+      3. FX / crypto spread  — deposit × 15bps × (90/365)
+      4. Cash margin         — deposit × cash_allocation × 1.5% × (90/365)
+      5. Premium sub         — uptake_prob × $10/month × 3 months
+      6. Cross-sell          — 90-day probability × avg cross-sell value
+      7. Referral            — 90-day probability × avg referral value
 
-    For exploit variants, the model applies:
-      - A cost-efficiency discount (the AI has calibrated incentive spend)
-      - A retention uplift (well-targeted offers produce stickier users)
-    Both scale with rounds of refinement.
+    For exploit variants (re-selected proven combos), an engagement multiplier
+    is applied to all revenue streams — better-targeted offers produce more
+    active users in their first 90 days. This scales with rounds of refinement
+    and is capped at +40%.
 
-    For the DB we store (fee_revenue=total_revenue, trading_revenue=0 [unused],
-    incentive_cost, ltv_90=net_ltv). This preserves schema compatibility.
+    Incentive cost is subtracted once at acquisition. For exploit variants,
+    cost efficiency improves each round (the AI learns to calibrate spend),
+    capped at a 50% reduction.
+
+    For DB compatibility the function returns
+    (fee_revenue=total_revenue, cost, cost, net_ltv).
     """
     if not converted:
         return (0.0, 0.0, 0.0, 0.0)
@@ -309,47 +288,33 @@ def _compute_ltv(
     mode = variant.get("selection_mode", "explore")
     prior_rounds = max(0, round_num - 2) if mode in ("exploit", "exploit_mutated") else 0
 
-    retention = ANNUAL_RETENTION.get(segment_id, 0.70)
-    if prior_rounds > 0:
-        retention = min(0.95, retention + prior_rounds * 0.02)
-
-    growth    = AUM_GROWTH_RATE.get(segment_id, 0.06)
     cash_pct  = CASH_ALLOCATION.get(segment_id, 0.15)
     prem_prob = PREMIUM_UPTAKE.get(segment_id, 0.05)
     intensity = TRADING_INTENSITY.get(segment_id, 1.0)
-    addl_dep  = ADDITIONAL_ANNUAL_DEPOSIT.get(segment_id, 1_000.0)
     xsell_p   = CROSS_SELL_PROB.get(segment_id, 0.10)
     ref_p     = REFERRAL_PROB.get(segment_id, 0.05)
 
-    total_revenue = 0.0
-    aum = deposit
-    survival = 1.0
+    # Revenue streams — all scaled to 90 days
+    mgmt_fee    = deposit * MANAGEMENT_FEE_RATE * YEAR_FRACTION
+    trading_rev = deposit * intensity * 0.001 * YEAR_FRACTION
+    spread_rev  = deposit * FX_SPREAD_RATE * YEAR_FRACTION
+    cash_rev    = deposit * cash_pct * INTEREST_SPREAD * YEAR_FRACTION
+    premium_rev = prem_prob * 10.0 * 3.0                 # $10/mo × 3 months
+    xsell_rev   = xsell_p * YEAR_FRACTION * 4 * CROSS_SELL_VALUE  # annualised → 90-day slice
+    ref_rev     = ref_p   * YEAR_FRACTION * 4 * REFERRAL_VALUE
 
-    for year in range(1, NPV_YEARS + 1):
-        survival *= retention
-        discount = 1.0 / ((1.0 + DISCOUNT_RATE) ** year)
+    total_revenue = mgmt_fee + trading_rev + spread_rev + cash_rev + premium_rev + xsell_rev + ref_rev
 
-        mgmt_fee     = aum * MANAGEMENT_FEE_RATE
-        trading_rev  = aum * intensity * 0.001
-        spread_rev   = aum * FX_SPREAD_RATE
-        cash_rev     = aum * cash_pct * INTEREST_SPREAD
-        premium_rev  = prem_prob * 10.0 * 12.0
-
-        year_revenue = (mgmt_fee + trading_rev + spread_rev + cash_rev + premium_rev) * survival
-        total_revenue += year_revenue * discount
-
-        aum = aum * (1.0 + growth) + addl_dep * survival
-
-    xsell_rev = xsell_p * CROSS_SELL_VALUE / (1.0 + DISCOUNT_RATE)
-    ref_rev   = ref_p * REFERRAL_VALUE / (1.0 + DISCOUNT_RATE)
-    total_revenue += xsell_rev + ref_rev
+    # Exploit engagement uplift: re-selected proven combos attract more active users
+    if mode in ("exploit", "exploit_mutated") and prior_rounds > 0:
+        engagement_mult = 1.0 + min(0.40, 0.12 + prior_rounds * 0.10)
+        total_revenue *= engagement_mult
 
     incentive_type  = variant.get("incentive_type", "cash_bonus")
     incentive_value = variant.get("incentive_value", 0.0) or 0.0
     cost = _incentive_cost(incentive_type, incentive_value, deposit)
 
-    # Exploit cost efficiency: proven combos spend incentive $ more wisely.
-    # Each round of refinement reduces effective cost by 15% (capped at 50%).
+    # Exploit cost efficiency: proven combos spend incentive $ more precisely
     if mode in ("exploit", "exploit_mutated"):
         cost_discount = min(0.50, 0.15 + prior_rounds * 0.12)
         cost *= (1.0 - cost_discount)
